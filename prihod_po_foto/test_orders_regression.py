@@ -13,6 +13,7 @@
 Запуск:  python -m pytest prihod_po_foto/test_orders_regression.py -q
      или: python prihod_po_foto/test_orders_regression.py
 """
+import json
 import os
 import re
 import sys
@@ -308,6 +309,39 @@ class TestOrdersEdgeCases(unittest.TestCase):
         self.assertEqual(od_mod.line_code_value("0"), "")        # «сверх заказа» кодом не считается
         self.assertEqual(od_mod.line_code_value(None), "")
         self.assertEqual(od_mod.line_code_value("A1"), "A1")     # нечисловой код не ломаем
+
+    def test_15_free_history_same_item_in_two_lines(self):
+        """
+        Историческое поступление без кода строки при одинаковой номенклатуре в двух строках заказа:
+        количество зачитывается построчно (сначала строка 1), общий остаток верный, двойного зачёта нет.
+        """
+        c, ctx = self.ctx([order(O1, "00ЦБ-000032", [order_line(ITEM_A, 10, "1"), order_line(ITEM_A, 20, "2")])],
+                          dict([receipt(R1, [rec_line(O1, ITEM_A, 12, "0")], "УПД-старое")]))
+        self.assertEqual([(r["code"], r["left"]) for r in ctx["rem"]], [("2", 18.0)])
+        self.assertFalse(ctx["use_code"])
+        doc, _ = post_doc(c, ctx, mk_lines((ITEM_A, 5)))
+        self.assertEqual(codes(doc), ["2"])          # код жив, а не «сверх заказа»
+        self.assertEqual(qtys(doc), [5.0])
+        self.assertEqual(links(doc), [O1])
+
+    def test_16_order_line_order_is_stable(self):
+        """Порядок строк заказа не зависит от того, в каком порядке их отдал OData."""
+        a, b = order_line(ITEM_A, 10, "1"), order_line(ITEM_A, 20, "2")
+        hist = dict([receipt(R1, [rec_line(O1, ITEM_A, 12, "0")], "УПД-старое")])
+        c1, ctx1 = self.ctx([order(O1, "00ЦБ-000032", [b, a])], hist)
+        c2, ctx2 = self.ctx([order(O1, "00ЦБ-000032", [a, b])], hist)
+        self.assertEqual([(r["code"], r["left"]) for r in ctx1["rem"]], [("2", 18.0)])
+        self.assertEqual([(r["code"], r["left"]) for r in ctx2["rem"]], [("2", 18.0)])
+
+    def test_17_surplus_row_has_no_code_key_at_all(self):
+        """Излишек: ключа КодСтроки в JSON нет вовсе (не null) — 1С сама покажет «сверх заказа»."""
+        c, ctx = self.ctx([order(O1, "00ЦБ-000032", [order_line(ITEM_A, 10, "1")])])
+        doc, _ = post_doc(c, ctx, mk_lines((ITEM_A, 15)))
+        self.assertEqual(codes(doc), ["1", None])
+        self.assertNotIn("КодСтроки", doc["Товары"][1])
+        payload = json.dumps(doc["Товары"], ensure_ascii=False)
+        self.assertNotIn('"КодСтроки": null', payload)
+        self.assertIn('"КодСтроки": 1', payload)
 
 
 if __name__ == "__main__":

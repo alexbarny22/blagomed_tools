@@ -61,6 +61,12 @@ def line_code_value(v):
     return int(s) if s.isdigit() else s
 
 
+def line_no(v):
+    """Номер строки табличной части как число — для стабильного порядка обхода."""
+    s = str("" if v is None else v).strip()
+    return int(s) if s.isdigit() else 0
+
+
 def norm(s):
     s = str(s).lower().replace("ё", "е")
     s = re.sub(r"[\"'«»“”.,;:()\[\]/\\_\-–—№#*+]", " ", s)
@@ -356,6 +362,10 @@ class OneC:
                 self.log(f"  заказы: запрос без фильтра по статусу ({str(e)[:80]})")
         orders = [o for o in orders or [] if "закрыт" not in str(o.get("Статус", "")).lower()]
         orders.sort(key=lambda r: r.get("Date", ""))
+        # порядок строк заказа — по номеру строки, а не «как отдал OData»: от него зависит,
+        # в какую строку заказа попадёт количество, поступившее без кода строки
+        for o in orders:
+            o["Товары"] = sorted(o.get("Товары") or [], key=lambda ln: line_no(ln.get("LineNumber")))
         self.log(f"  открытых заказов: {len(orders)} ({time.time() - t0:.1f} с)")
         if not orders:
             return None
