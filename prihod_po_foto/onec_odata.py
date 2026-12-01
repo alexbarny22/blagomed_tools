@@ -46,6 +46,21 @@ def to_num(v):
         return 0.0
 
 
+def line_code(v):
+    """
+    Код строки заказа из поля «КодСтроки». '0'/пусто — код не заполнен: 1С такое количество
+    считает «сверх заказа», это НЕ ссылка на строку заказа.
+    """
+    s = str("" if v is None else v).strip()
+    return "" if s in ("", "0") else s
+
+
+def line_code_value(v):
+    """Значение для записи в OData: реквизит «КодСтроки» числовой (Edm.Int64) — отдаём числом."""
+    s = line_code(v)
+    return int(s) if s.isdigit() else s
+
+
 def norm(s):
     s = str(s).lower().replace("ё", "е")
     s = re.sub(r"[\"'«»“”.,;:()\[\]/\\_\-–—№#*+]", " ", s)
@@ -383,35 +398,41 @@ class OneC:
         # как в этой базе строка поступления ссылается на заказ — узнаём по прошлым поступлениям/образцу
         sample = [ln for r in recs + ([tpl] if tpl else []) for ln in (r.get("Товары") or [])]
         field = next((self._order_ref_field(ln) for ln in sample if self._order_ref_field(ln)), "ЗаказПоставщику_Key")
-        got_code, got_item = {}, {}
+        # Коды строк, которые реально есть в открытых заказах: только они связывают поступление со строкой.
+        order_codes = {(o["Ref_Key"], line_code(ln.get("КодСтроки")))
+                       for o in orders for ln in o.get("Товары") or []}
+        order_codes = {k for k in order_codes if k[1]}
+        # Оприходовано: построчно (код строки из заказа) и отдельно — без кода ('0') либо с чужим кодом.
+        # Вторую часть раньше просто теряли, и старое поступление зачитывалось повторно.
+        got_code, got_free = {}, {}
         for r in recs:
             for ln in r.get("Товары") or []:
                 ok = ln.get(field)
                 if ok not in okeys:
                     continue
                 q_ = to_num(ln.get("Количество"))
-                code = ln.get("КодСтроки")
-                if code:
+                code = line_code(ln.get("КодСтроки"))
+                if code and (ok, code) in order_codes:
                     got_code[(ok, code)] = got_code.get((ok, code), 0) + q_
-                got_item[(ok, ln.get("Номенклатура_Key"))] = got_item.get((ok, ln.get("Номенклатура_Key")), 0) + q_
-        # совпадают ли коды строк поступлений с кодами строк заказов (тогда связь построчная)
-        order_codes = {(o["Ref_Key"], ln.get("КодСтроки")) for o in orders for ln in o.get("Товары") or []}
-        use_code = bool(got_code) and all(k in order_codes for k in got_code)
+                else:
+                    k = (ok, ln.get("Номенклатура_Key"))
+                    got_free[k] = got_free.get(k, 0) + q_
+        use_code = bool(got_code)      # в базе уже есть поступления с кодом строки заказа
         rem = []
         for o in orders:
-            left_item = {}
             for ln in o.get("Товары") or []:
                 if ln.get("Отменено"):
                     continue
                 item = ln.get("Номенклатура_Key")
+                code = line_code(ln.get("КодСтроки"))
                 qty = to_num(ln.get("Количество"))
-                if use_code:
-                    qty -= got_code.get((o["Ref_Key"], ln.get("КодСтроки")), 0)
-                else:              # поступило по товару — списываем со строк заказа по порядку
-                    k = (o["Ref_Key"], item)
-                    left_item.setdefault(k, got_item.get(k, 0))
-                    take = min(qty, left_item[k])
-                    left_item[k] -= take
+                if code:       # 1) построчно: поступившее с кодом именно этой строки
+                    qty -= got_code.get((o["Ref_Key"], code), 0)
+                k = (o["Ref_Key"], item)
+                if qty > 0.0001 and got_free.get(k, 0) > 0.0001:
+                    # 2) остаток закрываем поступлениями без кода строки — по порядку строк этого товара
+                    take = min(qty, got_free[k])
+                    got_free[k] -= take
                     qty -= take
                 if qty > 0.0001:
                     # цена в заказе за единицу — для сверки с накладной (с НДС, если цены в заказе без него)
@@ -419,7 +440,7 @@ class OneC:
                     if not o.get("ЦенаВключаетНДС", True) and to_num(ln.get("Количество")):
                         price = round(to_num(ln.get("СуммаСНДС") or ln.get("Сумма")) / to_num(ln.get("Количество")), 2)
                     rem.append({"order": o["Ref_Key"], "number": str(o.get("Number", "")).strip(),
-                                "date": o.get("Date", "")[:10], "item": item, "code": ln.get("КодСтроки"),
+                                "date": o.get("Date", "")[:10], "item": item, "code": code or None,
                                 "left": qty, "price": price})
         return {"orders": orders, "rem": rem, "field": field, "use_code": use_code}
 
@@ -580,8 +601,10 @@ class OneC:
                 ln[ofield] = r["order"] if r else EMPTY
                 if pattern and f"{obase}_Type" in pattern:
                     ln[f"{obase}_Type"] = pattern[f"{obase}_Type"]
-                if r and orders.get("use_code") and r.get("code"):
-                    ln["КодСтроки"] = r["code"]
+                # код строки заказа обязателен всегда, когда строка привязана к строке заказа:
+                # без него 1С считает всё количество «сверх заказа» и заказ не исполняется.
+                if r and line_code(r.get("code")):
+                    ln["КодСтроки"] = line_code_value(r.get("code"))
                 if r:
                     used_orders.add(r["order"])
             out.append(ln)
