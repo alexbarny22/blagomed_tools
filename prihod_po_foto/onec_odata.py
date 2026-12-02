@@ -628,23 +628,10 @@ class OneC:
             if f"{hbase}_Type" in tpl:
                 doc[f"{hbase}_Type"] = tpl[f"{hbase}_Type"]
 
-        stages = tpl.get("ЭтапыГрафикаОплаты") or []
-        if stages:
-            new, left = [], round(total, 2)
-            for i, st in enumerate(stages, 1):
-                s = {k: v for k, v in st.items() if "@" not in k}
-                s["LineNumber"] = str(i)
-                pct = to_num(st.get("ПроцентПлатежа")) or (100.0 if len(stages) == 1 else 0)
-                amt = left if i == len(stages) else round(total * pct / 100, 2)
-                left = round(left - amt, 2)
-                s["СуммаПлатежа"] = amt
-                for k in list(s):
-                    if "Дата" in k and isinstance(s[k], str):
-                        s[k] = odt(doc_date.replace(hour=0, minute=0, second=0))
-                    elif ("Зачет" in k or "Зачёт" in k or "Залог" in k) and isinstance(s[k], (int, float)):
-                        s[k] = 0
-                new.append(s)
-            doc["ЭтапыГрафикаОплаты"] = new
+        # Этапы графика оплаты намеренно НЕ переносим из образца: 1С сама строит график
+        # при проведении по заказам/условиям оплаты. Скопированные этапы вместе с КодСтроки
+        # в строках дают отказ проведения (проверено на 00ЦБ-000995…001000: с этапами — не
+        # проводится, без них — проводится, график 1С восстанавливает сама).
         return doc
 
     def create(self, doc, post=True):

@@ -344,6 +344,28 @@ class TestOrdersEdgeCases(unittest.TestCase):
         self.assertIn('"КодСтроки": 1', payload)
 
 
+    def test_18_payment_stages_are_not_copied_from_template(self):
+        """
+        ТЧ «ЭтапыГрафикаОплаты» из образца в 1С не передаётся: график строит сама 1С при проведении.
+        Скопированные этапы вместе с КодСтроки строк дают отказ проведения
+        (00ЦБ-000995…001000 проводились только после очистки этой ТЧ).
+        """
+        c, ctx = self.ctx([order(O1, "00ЦБ-000032", [order_line(ITEM_A, 10, "1")])])
+        tpl = tpl_doc()
+        tpl["ЭтапыГрафикаОплаты"] = [
+            {"LineNumber": "1", "ПроцентПлатежа": 60, "СуммаПлатежа": 300.0, "Сдвиг": 0,
+             "ДатаПлатежа": "2026-11-24T00:00:00",
+             "@odata.type": "#StandardODATA.Document_ПриобретениеТоваровУслуг_ЭтапыГрафикаОплаты"},
+            {"LineNumber": "2", "ПроцентПлатежа": 40, "СуммаПлатежа": 200.0, "Сдвиг": 5,
+             "ДатаПлатежа": "2026-11-24T00:00:00"},
+        ]
+        doc, _ = post_doc(c, ctx, mk_lines((ITEM_A, 10)), tpl=tpl)
+        self.assertNotIn("ЭтапыГрафикаОплаты", doc)
+        # привязки заказов при этом сохраняются
+        self.assertEqual(codes(doc), ["1"])
+        self.assertEqual(links(doc), [O1])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
 
