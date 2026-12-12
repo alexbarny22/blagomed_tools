@@ -110,8 +110,10 @@ class Core:
 
     BORROW = ["PRICE_DB_VERSION", "store_names", "find_pair", "load_stock_and_prices",
               "get_prices", "load_price_db", "save_price_db", "fetch_price_docs",
-              "update_price_db", "pick_article", "sort_articles", "find_template", "vat_fields",
-              "move_work"]
+              "fetch_price_headers", "fetch_doc_rows", "update_price_db",
+              "update_price_db_fast", "_take_price_rows", "_empty_price_db",
+              "pick_article", "sort_articles", "find_template",
+              "vat_fields", "move_work"]
 
     def __init__(self):
         self.od = mb.OData()
@@ -119,6 +121,9 @@ class Core:
         self.settings = mb.load_settings()
         self.warehouses, self.noms, self.pairs = {}, {}, {}
         self.mg_keys, self.mg_by_name, self.mapping = set(), {}, {}
+        self.pairs_multi, self.meta, self.mg_cards = {}, {}, {}
+        self.matcher = mb.Matcher()
+        self.no_pair, self.stats = [], {}
         self.org_from = self.org_to = self.price_type = None
         self.items, self.ready, self.error = [], False, ""
         self.lock = threading.Lock()
@@ -203,7 +208,8 @@ class Core:
                 noms, source = cache["noms"], "из сохранённого файла"
         if noms is None:
             noms = od.get_all("Catalog_Номенклатура",
-                              {"$select": "Ref_Key,Description,IsFolder,DeletionMark"},
+                              {"$select": "Ref_Key,Description,IsFolder,DeletionMark,"
+                                          "Артикул,Code,ТипНоменклатуры"},
                               label="Номенклатура", order="Ref_Key")
             source = "загружена из 1С"
             mb.save_cache({"saved": datetime.datetime.now().replace(microsecond=0).isoformat(),
@@ -226,17 +232,18 @@ class Core:
 
         self.noms, self.pairs, self.mg_keys, self.mg_by_name = {}, {}, set(), {}
         self.mapping = mb.load_mapping()
+        self.pairs_multi, self.meta, self.mg_cards = {}, {}, {}
+        (self.noms, self.mg_cards, self.pairs_multi,
+         self.mg_by_name, self.mg_keys) = mb.split_nomenclature(noms)
         for n in noms:
-            if n.get("IsFolder") or n.get("DeletionMark"):
-                continue
-            name = n.get("Description") or ""
-            nn = mb.norm(name)
-            if mb.SUFFIX_RE.search(nn):
-                self.pairs[mb.mg_base(nn)] = n["Ref_Key"]
-                self.mg_keys.add(n["Ref_Key"])
-                self.mg_by_name[nn] = n["Ref_Key"]
-            else:
-                self.noms[n["Ref_Key"]] = name
+            if not n.get("IsFolder") and not n.get("DeletionMark"):
+                self.meta[n["Ref_Key"]] = mb.card_meta(n)
+        self.matcher = mb.Matcher(self.mapping, self.pairs_multi, self.mg_by_name)
+        self.pairs = self.matcher.pairs
+        self.ready, self.error = True, ""
+        self.say(f"Номенклатура {source}: карточек {config.SUFFIX} — {len(self.mg_keys)}, "
+                 f"Товаров/услуг: {sum(1 for m in self.meta.values() if m['type'] == 'Товар')}/"
+                 f"{sum(1 for m in self.meta.values() if m['type'] == 'Услуга')}.")
 
         s = self.settings
         if s.get("src_key") not in self.warehouses.values():
@@ -256,35 +263,35 @@ class Core:
     def refresh(self, force_prices=False):
         self._force_prices = force_prices
         stock, prices, extra = self.load_stock_and_prices()
-        for n in extra:
-            nn = mb.norm(n.get("Description"))
-            if mb.SUFFIX_RE.search(nn):
-                self.pairs[mb.mg_base(nn)] = n["Ref_Key"]
-                self.mg_keys.add(n["Ref_Key"])
-                self.mg_by_name[nn] = n["Ref_Key"]
-            else:
-                self.noms[n["Ref_Key"]] = n.get("Description") or ""
+        if extra:
+            noms_add, mg_add, multi_add, by_name_add, keys_add = mb.split_nomenclature(extra)
+            for n in extra:
+                self.meta[n["Ref_Key"]] = mb.card_meta(n)
+            self.noms.update(noms_add)
+            self.mg_cards.update(mg_add)
+            for base, keys in multi_add.items():
+                self.pairs_multi[base] = list(dict.fromkeys(self.pairs_multi.get(base, []) + keys))
+            self.mg_by_name.update(by_name_add)
+            self.mg_keys |= keys_add
+            self.matcher = mb.Matcher(self.mapping, self.pairs_multi, self.mg_by_name)
+            self.pairs = self.matcher.pairs
+            self.say(f"Догружено карточек, которых не было в сохранённом списке: {len(extra)}.")
         self.last = (stock, prices)
         self.build_items()
         if getattr(self, "price_src", ""):
             self.say(self.price_src)
-        self.say(f"Остатки обновлены: доступно к передаче {len(self.items)} позиций.")
+        msg = f"Остатки обновлены: доступно к передаче {len(self.items)} позиций"
+        if self.no_pair:
+            msg += f"; без пары {config.SUFFIX}: {len(self.no_pair)} (вкладка «Без пары»)"
+        self.say(msg + ".")
 
     def build_items(self):
         stock, prices = self.last
         src, dst = self.settings["src_key"], self.settings["dst_key"]
-        items = []
-        for key, name in self.noms.items():
-            st = stock.get((key, src))
-            if not st or st[0] <= 0:
-                continue
-            pair = self.find_pair(name)
-            if not pair:
-                continue
-            items.append({"key": key, "name": name, "pair": pair, "price": prices.get(key),
-                          "free": st[1], "store": stock.get((pair, dst), [0.0, 0.0])[0]})
-        items.sort(key=lambda x: mb.norm(x["name"]))
-        self.items = items
+        found, no_pair, stats = mb.collect_items(self.noms, self.meta, self.mg_cards,
+                                                stock, prices, src, dst, self.matcher)
+        self.items = sorted(found.values(), key=lambda x: mb.norm(x["name"]))
+        self.no_pair, self.stats = no_pair, stats
 
     def set_dst(self, key):
         name = next((n for n, k in self.warehouses.items() if k == key), None)
@@ -415,6 +422,8 @@ def state():
         "src": s.get("src_name"), "dst": s.get("dst_key"), "stores": stores,
         "org": f"{core.org_from[1]} → {core.org_to[1]}" if core.org_from else "",
         "items": core.items,
+        "no_pair": core.no_pair,
+        "stats": core.stats,
     })
 
 

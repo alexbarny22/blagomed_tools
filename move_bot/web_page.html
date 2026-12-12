@@ -86,6 +86,19 @@
       </div>
       <div id="result" style="margin-top:12px"></div>
     </div>
+
+    <div class="card">
+      <div class="row">
+        <b>Без пары «(МГ)» — только Товары: <span id="npCount">0</span></b>
+        <span class="mute">эти позиции с остатком не передаются: в 1С нет карточки «… (МГ)»</span>
+        <button class="btn" onclick="$('npWrap').classList.toggle('hidden')">Показать / скрыть</button>
+      </div>
+      <div id="npWrap" class="wrap hidden" style="margin-top:10px"><table>
+        <thead><tr><th>Номенклатура (общий склад)</th><th>Артикул</th>
+          <th class="n">Свободно на общем</th><th>Причина</th></tr></thead>
+        <tbody id="npb"></tbody>
+      </table></div>
+    </div>
   </section>
 
   <section id="p2" class="hidden">
@@ -108,7 +121,7 @@
 </main>
 
 <script>
-let S = {items:[]}, sel = {}, itemsSig = "", curTab = 1;
+let S = {items:[]}, sel = {}, itemsSig = "", noPairSig = "", curTab = 1;
 // базовый адрес: работает и на :8090/, и через IIS по адресу …/movebot
 const B = location.pathname.endsWith("/") ? location.pathname : location.pathname + "/";
 const $ = id => document.getElementById(id);
@@ -140,6 +153,20 @@ async function loadLog(){
   if (r.status===401){ location.href = B; return; }
   $("log").textContent = await r.text(); $("log").scrollTop = 1e9; }
 
+function renderNoPair(){
+  const q = val("q").toLowerCase().replace(/ё/g,"е");
+  const all = S.no_pair || [];
+  const rows = all.filter(n => !q || String(n.name).toLowerCase().replace(/ё/g,"е").includes(q));
+  const svc = (S.stats && S.stats.services) ? ` (услуг на Общем не учитываем: ${S.stats.services})` : "";
+  $("npCount").textContent = all.length + svc;
+  $("npb").innerHTML = rows.length ? rows.map(n => {
+    const why = n.reason === "already_mg" ? "уже (МГ) на Общем" : `нет карточки «(МГ)»`;
+    return `<tr${n.reason === "already_mg" ? "" : ' class="off"'}><td>${esc(n.name)}</td>`
+         + `<td>${esc(n.article || "—")}</td><td class="n">${fmt(n.free)}</td>`
+         + `<td class="mute">${why}</td></tr>`;
+  }).join("") : `<tr><td colspan="4" class="mute">${S.ready ? "Все товары с остатком имеют пару (МГ)" : "Загрузка…"}</td></tr>`;
+}
+
 function render(){
   const q = val("q").toLowerCase().replace(/ё/g,"е"), only = $("onlySel").checked;
   let html = "";
@@ -159,6 +186,7 @@ function render(){
   let n=0, cnt=0, total=0;
   for (const it of S.items){ const q2 = sel[it.key]||0; if(q2){ n++; cnt+=q2; total+=q2*(it.price||0);} }
   $("sum").textContent = `Отмечено: ${n} поз., ${fmt(cnt)} шт., на ${money(total)} ₽`;
+  renderNoPair();
 }
 function tog(k,on){ if(on){ sel[k]=sel[k]||1; } else delete sel[k]; render(); }
 function setQty(k,v){ v=parseFloat(String(v).replace(",",".")); if(v>0) sel[k]=v; else delete sel[k]; render(); }
@@ -192,6 +220,8 @@ async function poll(){
   if (document.activeElement !== ds) ds.value = S.dst || "";
   const sig = JSON.stringify(S.items);
   if (sig !== itemsSig && !(document.activeElement && document.activeElement.type==="number")){ itemsSig = sig; render(); }
+  const npSig = JSON.stringify(S.no_pair || []);
+  if (npSig !== noPairSig){ noPairSig = npSig; renderNoPair(); }
   $("msgs").textContent = S.messages.join("\n"); $("msgs").scrollTop = 1e9;
   if (S.result){ $("result").textContent = S.result.text; $("result").className = S.result.ok ? "ok" : "bad"; }
   $("err").classList.toggle("hidden", !(S.error && !S.ready)); $("err").textContent = S.error ? "Ошибка: "+S.error : "";
