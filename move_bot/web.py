@@ -260,22 +260,22 @@ class Core:
         self.say(f"Номенклатура {source}: карточек {config.SUFFIX} — {len(self.mg_keys)}.")
 
     # --- остатки и цены
-    def refresh(self, force_prices=False):
-        self._force_prices = force_prices
-        stock, prices, extra = self.load_stock_and_prices()
-        if extra:
-            noms_add, mg_add, multi_add, by_name_add, keys_add = mb.split_nomenclature(extra)
-            for n in extra:
-                self.meta[n["Ref_Key"]] = mb.card_meta(n)
-            self.noms.update(noms_add)
-            self.mg_cards.update(mg_add)
-            for base, keys in multi_add.items():
-                self.pairs_multi[base] = list(dict.fromkeys(self.pairs_multi.get(base, []) + keys))
-            self.mg_by_name.update(by_name_add)
-            self.mg_keys |= keys_add
-            self.matcher = mb.Matcher(self.mapping, self.pairs_multi, self.mg_by_name)
-            self.pairs = self.matcher.pairs
-            self.say(f"Догружено карточек, которых не было в сохранённом списке: {len(extra)}.")
+    def refresh(self, rebuild_prices=False, reason=None):
+        """Обычное обновление всегда инкрементально: цены — только шапки документов.
+
+        Полный пересбор базы цен (около 30 с) включается лишь явной кнопкой
+        «Пересобрать цены» либо автоматически при изменении учтённых документов в 1С.
+        """
+        self._force_prices = bool(rebuild_prices)
+        self._prices_reason = (reason or ("кнопка «Пересобрать цены»" if rebuild_prices else None))
+        res = self.load_stock_and_prices()
+        stock, prices, extra = res[0], res[1], res[2]
+        mg_new = res[3] if len(res) > 3 else []
+        extra_added = mb.apply_cards(self, extra)
+        if extra_added:
+            self.say(f"Догружено карточек, которых не было в сохранённом списке: {extra_added}.")
+        if mg_new:
+            self.say(f"Новые карточки {config.SUFFIX} из 1С: {len(mg_new)} — уже в списке пар.")
         self.last = (stock, prices)
         self.build_items()
         if getattr(self, "price_src", ""):
@@ -433,7 +433,14 @@ def api_refresh():
     d = request.get_json(silent=True) or {}
     if d.get("dst"):
         core.set_dst(d["dst"])
-    ok = core.run("Загружаю остатки и цены…", lambda: core.refresh(bool(d.get("force_prices"))))
+    if d.get("force_prices") and not d.get("rebuild_prices"):
+        core.say("Внимание: устаревший запрос с force_prices — цены обновляются обычным "
+                 "путём, полный пересбор только кнопкой «Пересобрать цены».")
+    rebuild = bool(d.get("rebuild_prices"))
+    title = ("Пересобираю базу цен из 1С (все документы, около 30 с)…" if rebuild
+             else "Загружаю остатки и цены…")
+    ok = core.run(title, lambda: core.refresh(rebuild_prices=rebuild,
+                                              reason="веб-сервер"))
     return jsonify({"started": ok})
 
 

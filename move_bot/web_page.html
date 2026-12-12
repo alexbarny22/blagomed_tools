@@ -67,8 +67,8 @@
       <div class="row" style="margin-top:10px">
         <input type="text" id="q" placeholder="Поиск по названию…" oninput="render()">
         <label><input type="checkbox" id="onlySel" onchange="render()"> только отмеченные</label>
-        <button class="btn" onclick="post('/api/refresh',{dst:val('dst')})">Обновить остатки</button>
-        <button class="btn" onclick="post('/api/refresh',{dst:val('dst'),force_prices:true})">Обновить цены</button>
+        <button class="btn" onclick="post('/api/refresh',{dst:val('dst')})">Обновить остатки и цены</button>
+        <button class="btn" onclick="rebuildPrices()" title="Перечитать из 1С все документы установки цен (около 30 с). Обычно не нужно.">Пересобрать цены…</button>
       </div>
     </div>
 
@@ -142,6 +142,14 @@ async function post(url, body){
   poll(); return j;
 }
 async function setDst(){ await post("/api/dst",{dst:val("dst")}); }
+async function rebuildPrices(){
+  const q = "Перечитать из 1С ВСЕ документы «Установка цен номенклатуры»?\n\n"
+          + "Обычно это не нужно: новые и перепроведённые документы подхватываются\n"
+          + "за 1–2 секунды при обычном обновлении.\n"
+          + "Полное чтение занимает около 30 секунд.";
+  if (!confirm(q)) return;
+  await post("/api/refresh",{dst:val("dst"), rebuild_prices:true});
+}
 async function logout(){ await post("/api/logout",{}); location.href = B; }
 async function admin(url, q){
   if(!confirm(q)) return;

@@ -121,8 +121,11 @@ def main():
 
     od.heads["d2"] = {"Date": "2026-02-05T10:00:00", "Posted": True, "DeletionMark": False}
     db, src = c.update_price_db()
+    assert od.row_calls == [], od.row_calls
     assert db["items"]["n2"] == ["2026-02-05T10:00:00", 200.0]
     print("F дата документа изменилась -> пересбор: ок (", src, ")")
+    assert "пересбор" in src and db["rebuild_reason"].startswith("изменились данные")
+    assert "дата=" in db["rebuild_reason"], db["rebuild_reason"]
 
     od.heads.pop("d4")
     od.rows.pop("d4")
@@ -133,7 +136,30 @@ def main():
     c.price_type = "OTHER"
     db, src = c.update_price_db()
     assert db["items"] == {} and db["v"] == c.PRICE_DB_VERSION
+    assert "кэша цен ещё нет" in db["rebuild_reason"], db["rebuild_reason"]
     print("H смена вида цены -> полный прогон: ок")
+    c.price_type = PT
+    db, src = c.update_price_db()          # кэш от другого вида цены — ещё один полный прогон
+    assert "пересбор" in src, src
+
+    # I: два подряд обычных обновления (как два нажатия кнопки) — оба только шапки
+    od.header_calls, od.row_calls = 0, []
+    db, src1 = c.update_price_db()
+    db, src2 = c.update_price_db()
+    assert od.row_calls == [], od.row_calls
+    assert od.header_calls == 2, od.header_calls
+    assert "только шапки" in src1 and "только шапки" in src2, (src1, src2)
+    assert "пересбор" not in src1 and "пересбор" not in src2
+    print("I два нажатия подряд: оба по шапкам, полного чтения нет")
+
+    # J: явный пересбор — только по кнопке и с причиной в сообщении и в кэше
+    db, src = c.update_price_db(force=True, reason="кнопка «Пересобрать цены»")
+    assert "пересбор: принудительный пересбор по кнопке" in src, src
+    assert "кнопка «Пересобрать цены»" in src, src
+    assert db["rebuild_at"] and db["rebuild_reason"]
+    db, src = c.update_price_db()
+    assert "только шапки" in src, src
+    print("J пересбор по кнопке: причина в сообщении и в кэше; следующий прогон — по шапкам")
     print("ВСЕ ПРОВЕРКИ ПРОЙДЕНЫ")
 
 
