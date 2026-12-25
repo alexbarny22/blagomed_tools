@@ -35,16 +35,18 @@ CACHE_FILE = os.path.join(HERE, "cache_1c.json")   # сохранённые но
 TEMPLATE_FILE = os.path.join(HERE, "transfer_template.json")  # образец шапки передачи
 PRICE_CACHE = os.path.join(HERE, "prices_cache.json")  # закупочные цены, обновляются раз в день
 CACHE_DAYS = getattr(config, "CACHE_DAYS", 30)
-CACHE_VERSION = 2                                   # старые (неполные) файлы перезагружаются       # полная перезагрузка не чаще раза в N дней
+CACHE_VERSION = 3                                   # старые (неполные) файлы перезагружаются       # полная перезагрузка не чаще раза в N дней
 EMPTY = "00000000-0000-0000-0000-000000000000"
 
 DOC_TRANSFER = "Document_ПередачаТоваровМеждуОрганизациями"
 DOC_MOVE = "Document_ПеремещениеТоваров"
 DOC_SORT = "Document_ПересортицаТоваров"
+DOC_PRICE = "Document_УстановкаЦенНоменклатуры"
 REQUIRED = ["Catalog_Склады", "Catalog_Номенклатура", "Catalog_Организации", "Catalog_ВидыЦен",
             DOC_TRANSFER, DOC_MOVE, DOC_SORT]
 STOCK_REGS = ["AccumulationRegister_СвободныеОстатки", "AccumulationRegister_ТоварыНаСкладах"]
 PRICE_REGS = ["InformationRegister_ЦеныНоменклатуры25", "InformationRegister_ЦеныНоменклатуры"]
+MG_SELECT = "Ref_Key,Description,IsFolder,DeletionMark,Артикул,Code,ТипНоменклатуры"
 
 # поля шапки образца, которые не копируем
 TPL_SKIP = {"Ref_Key", "DataVersion", "DeletionMark", "Number", "Date", "Posted",
@@ -79,7 +81,7 @@ def load_mapping():
                     continue
                 if i == 0 and norm(parts[0]).startswith("общий"):
                     continue          # заголовок
-                res[norm(parts[0].strip('"'))] = norm(parts[1].strip('"'))
+                res[norm_key(parts[0].strip('"'))] = norm_key(parts[1].strip('"'))
     except FileNotFoundError:
         pass
     except Exception as e:
@@ -90,6 +92,235 @@ def load_mapping():
 def mg_base(nn):
     """Нормализованное имя без «(МГ)» (где бы суффикс ни стоял) — для поиска пары."""
     return norm(SUFFIX_RE.sub(" ", nn))
+
+
+# ---------------------------------------------------------------- сопоставление (МГ)
+# Одно и то же сравнение используют и окно (App), и серверная версия (web.py→Core).
+_HOMO = str.maketrans({"a": "а", "e": "е", "o": "о", "p": "р", "c": "с", "x": "х",
+                       "y": "у", "k": "к", "m": "м", "t": "т", "h": "н"})
+_PUNCT_RE = re.compile(r"\s*([,;:/().])\s*")
+
+
+def norm_key(s):
+    """Нормализация для сравнения названий: регистр, ё, латиница-двойники,
+    лишние пробелы и запятые, знаки препинания с пробелами вокруг."""
+    s = norm(s).translate(_HOMO)
+    s = re.sub(r"[«»\"']", "", s)
+    s = _PUNCT_RE.sub(r"\1", s)
+    return re.sub(r"\s+", " ", s).strip(" ,;")
+
+
+# хвостовые слова цвета: «… (синтепух) черный» и «… серый» — одна и та же карточка (МГ)
+COLOR_TAILS = ("черный", "черная", "черное", "черн", "серый", "серая", "серое", "сер",
+               "бежевый", "бежевая", "беж", "хаки", "синий", "синяя", "синее", "син",
+               "белый", "белая", "белое", "бел", "красный", "красная", "красное", "красн",
+               "розовый", "розовая", "розов", "голубой", "голубая", "голуб",
+               "фиолетовый", "фиолетовая", "фиол", "бирюзовый", "бирюзовая", "бирюз",
+               "коричневый", "коричневая", "корич", "желтый", "желтая", "желт",
+               "зеленый", "зеленая", "зелен")
+_COLOR_RE = re.compile(r"[ ,;\-]*(" + "|".join(COLOR_TAILS) + r")$")
+
+
+def strip_color(nn):
+    """Снимает у нормализованного названия хвостовое слово цвета (один раз)."""
+    return _COLOR_RE.sub("", nn).strip(" ,;-")
+
+
+class Matcher:
+    """Сопоставление позиции общего склада с карточкой «… (МГ)».
+
+    Приоритет: mapping.csv → точное совпадение названия без «(МГ)» → совпадение
+    после снятия хвостового слова цвета (только если такая карточка (МГ) ровно одна).
+    """
+
+    def __init__(self, mapping=None, pairs_multi=None, mg_by_name=None):
+        self.mapping = mapping or {}
+        self.multi = pairs_multi or {}
+        self.by_name = mg_by_name or {}
+        self.pairs = {b: ks[0] for b, ks in self.multi.items() if len(ks) == 1}
+
+    def pair(self, name):
+        """(ключ карточки (МГ) или None, как нашли: mapping/exact/color/none)."""
+        nn = norm_key(name)
+        target = self.mapping.get(nn)
+        if target:
+            key = self.by_name.get(target)
+            if key:
+                return key, "mapping"
+        base = mg_base(nn)
+        key = self.pairs.get(base)
+        if key:
+            return key, "exact"
+        core = strip_color(base)
+        if core and core != base:
+            keys = self.multi.get(core) or []
+            if len(keys) == 1:
+                return keys[0], "color"
+        return None, "none"
+
+    def explain(self, reason):
+        return {"mapping": "пара из mapping.csv", "exact": "совпало название",
+                "color": "совпало название без цвета", "none": "нет карточки"}.get(reason, reason)
+
+
+def split_nomenclature(cards):
+    """Делит карточки номенклатуры на позиции и карточки «(МГ)».
+
+    Возвращает (noms {ключ: название}, mg_cards {ключ: название},
+    pairs_multi {база: [ключи (МГ)]}, mg_by_name {норм. название: ключ}, mg_keys)."""
+    noms, mg_cards, multi, by_name, mg_keys = {}, {}, {}, {}, set()
+    for n in cards:
+        if n.get("IsFolder") or n.get("DeletionMark"):
+            continue
+        name = n.get("Description") or ""
+        nn = norm_key(name)
+        if SUFFIX_RE.search(nn):
+            multi.setdefault(mg_base(nn), []).append(n["Ref_Key"])
+            by_name[nn] = n["Ref_Key"]
+            mg_cards[n["Ref_Key"]] = name
+            mg_keys.add(n["Ref_Key"])
+        else:
+            noms[n["Ref_Key"]] = name
+    return noms, mg_cards, multi, by_name, mg_keys
+
+
+def card_meta(card):
+    """Тип и артикул карточки — для фильтра «только Товары» и диагностики."""
+    return {"type": card.get("ТипНоменклатуры") or "",
+            "article": card.get("Артикул") or "", "code": card.get("Code") or ""}
+
+
+def is_product(meta):
+    """Товар ли это (услуги и работы в передаче не участвуют)."""
+    return (meta or {}).get("type") in ("", "Товар")
+
+
+def fetch_mg_cards(od):
+    """Карточки «(МГ)» из 1С — один лёгкий запрос (только шапки, ~0,1 с).
+
+    Отбор по названию делает 1С (substringof), поэтому полная перезагрузка
+    номенклатуры не нужна: карточка, заведённая только что, видна сразу."""
+    return od.get_all("Catalog_Номенклатура",
+                      {"$filter": "substringof('%s',Description)" % config.SUFFIX,
+                       "$select": MG_SELECT},
+                      page=2000, label="Карточки " + config.SUFFIX)
+
+
+def diff_mg_cards(rows, mg_cards, noms):
+    """Какие карточки из ответа 1С надо дописать в память: новые и переименованные."""
+    out = []
+    for n in rows:
+        key, name = n.get("Ref_Key"), n.get("Description") or ""
+        if not key or n.get("IsFolder") or n.get("DeletionMark"):
+            continue
+        if not SUFFIX_RE.search(norm_key(name)):
+            continue                      # «(МГ)» не хвостовой суффикс — не пара
+        old = mg_cards.get(key) or noms.get(key)
+        if old is None or norm_key(old) != norm_key(name):
+            out.append(n)
+    return out
+
+
+def apply_cards(state, cards):
+    """Дописывает карточки в наборы номенклатуры (окно move_bot.App или web.Core).
+
+    Работает и с новыми, и с переименованными карточками: старое название
+    убирается, Matcher пересобирается. Возвращает число применённых карточек."""
+    if not cards:
+        return 0
+    for n in cards:                       # переименованные — сначала убрать старое
+        key = n["Ref_Key"]
+        old = state.mg_cards.get(key) or state.noms.get(key)
+        if not old:
+            continue
+        old_nn = norm_key(old)
+        state.mg_by_name.pop(old_nn, None)
+        state.noms.pop(key, None)
+        base = mg_base(old_nn)
+        rest = [k for k in state.pairs_multi.get(base, []) if k != key]
+        if rest:
+            state.pairs_multi[base] = rest
+        else:
+            state.pairs_multi.pop(base, None)
+    noms_add, mg_add, multi_add, by_name_add, keys_add = split_nomenclature(cards)
+    for n in cards:
+        state.meta[n["Ref_Key"]] = card_meta(n)
+    state.noms.update(noms_add)
+    state.mg_cards.update(mg_add)
+    for base, keys in multi_add.items():
+        state.pairs_multi[base] = list(dict.fromkeys(state.pairs_multi.get(base, []) + keys))
+    state.mg_by_name.update(by_name_add)
+    state.mg_keys |= keys_add
+    state.matcher = Matcher(state.mapping, state.pairs_multi, state.mg_by_name)
+    state.pairs = state.matcher.pairs
+    return len(cards)
+
+
+def cache_add_cards(od, cards):
+    """Дописывает карточки в файл кэша и сверяет число карточек с 1С.
+
+    Без этого число карточек в файле разойдётся с базой, и при следующем запуске
+    номенклатура будет загружена заново целиком (несколько минут)."""
+    cards = [n for n in cards if n.get("Ref_Key")]
+    if not cards:
+        return
+    cache = load_cache()
+    if not cache.get("noms"):
+        return
+    by_key = {n.get("Ref_Key"): n for n in cache["noms"]}
+    for n in cards:
+        key = n["Ref_Key"]
+        old = by_key.get(key)
+        if old is not None:
+            old["Description"] = n.get("Description") or old.get("Description")
+            continue
+        by_key[key] = {k: n.get(k) for k in ("Ref_Key", "Description", "IsFolder",
+                                             "DeletionMark", "Артикул", "Code",
+                                             "ТипНоменклатуры")}
+    cache["noms"] = list(by_key.values())
+    try:
+        cache["count"] = od.count("Catalog_Номенклатура")
+    except Exception as e:
+        log("Кэш номенклатуры: не удалось сверить число карточек — " + str(e)[:200])
+        cache["count"] = len(cache["noms"])
+    cache["saved"] = datetime.datetime.now().replace(microsecond=0).isoformat()
+    save_cache(cache)
+
+
+def collect_items(noms, meta, mg_cards, stock, prices, src, dst, matcher):
+    """Список к передаче + диагностика «без пары (МГ)».
+
+    Возвращает (items {ключ: словарь}, no_pair [словари], stats {счётчики})."""
+    items, no_pair, mg_on_src = {}, [], []
+    for key, name in noms.items():
+        st = stock.get((key, src))
+        if not st or st[0] <= 0:
+            continue
+        m = meta.get(key) or {}
+        if not is_product(m):
+            continue                       # услуга/работа — не товар, в списке не нужна
+        pair, reason = matcher.pair(name)
+        if not pair:
+            no_pair.append({"key": key, "name": name, "article": m.get("article") or "",
+                            "free": st[1], "reason": reason})
+            continue
+        items[key] = {"key": key, "name": name, "pair": pair, "price": prices.get(key),
+                      "free": st[1], "store": stock.get((pair, dst), [0.0, 0.0])[0],
+                      "match": reason}
+    # карточки «(МГ)», у которых есть остаток на общем складе: переносить нечего
+    # (пересортица делается из обычной позиции), но такие остатки надо видеть
+    for key, name in mg_cards.items():
+        st = stock.get((key, src))
+        if st and st[0] > 0:
+            m = meta.get(key) or {}
+            mg_on_src.append({"key": key, "name": name, "article": m.get("article") or "",
+                              "free": st[1], "reason": "already_mg"})
+    stats = {"services": sum(1 for k, _ in noms.items()
+                             if (meta.get(k) or {}).get("type") == "Услуга"),
+             "no_pair": len(no_pair), "mg_on_src": len(mg_on_src)}
+    no_pair.sort(key=lambda x: norm(x["name"]))
+    mg_on_src.sort(key=lambda x: norm(x["name"]))
+    return items, no_pair + mg_on_src, stats
 
 
 def fmt(v):
@@ -576,6 +807,9 @@ class App(tk.Tk):
         self.price_type = None                  # ключ вида цены
         self.noms, self.pairs, self.items, self.mg_keys = {}, {}, {}, set()
         self.mg_by_name, self.mapping = {}, {}
+        self.pairs_multi, self.meta, self.mg_cards = {}, {}, {}
+        self.matcher = Matcher()
+        self.no_pair, self.stats = [], {}
         self.busy = False
         self._last_progress = 0.0
         self.od.progress = self.progress_from_thread
@@ -636,11 +870,18 @@ class App(tk.Tk):
 
         bot = ttk.Frame(self, padding=(10, 8))
         bot.pack(fill="x")
-        self.btn_refresh = ttk.Button(bot, text="Обновить остатки", command=self.refresh)
+        self.btn_refresh = ttk.Button(
+            bot, text="Обновить остатки",
+            command=lambda: self.refresh(reason="кнопка «Обновить остатки»"))
         self.btn_refresh.pack(side="left")
         ttk.Button(bot, text="Снять отметки", command=self.clear_checks).pack(side="left", padx=6)
-        self.btn_prices = ttk.Button(bot, text="Обновить цены", command=self.reload_prices)
+        # обычное обновление цен — только шапки документов (1–2 с), без пересбора базы
+        self.btn_prices = ttk.Button(
+            bot, text="Обновить цены",
+            command=lambda: self.refresh(reason="кнопка «Обновить цены»"))
         self.btn_prices.pack(side="left", padx=(0, 6))
+        self.btn_rebuild = ttk.Button(bot, text="Пересобрать цены…", command=self.rebuild_prices)
+        self.btn_rebuild.pack(side="left", padx=(0, 6))
         self.btn_noms = ttk.Button(bot, text="Обновить номенклатуру", command=self.reload_noms)
         self.btn_noms.pack(side="left")
         self.lbl_sum = ttk.Label(bot, text="")
@@ -749,7 +990,8 @@ class App(tk.Tk):
                 if self.od.progress and source:
                     self.od.progress(source)
                 noms = od.get_all("Catalog_Номенклатура",
-                                  {"$select": "Ref_Key,Description,IsFolder,DeletionMark"},
+                                  {"$select": "Ref_Key,Description,IsFolder,DeletionMark,"
+                                              "Артикул,Code,ТипНоменклатуры"},
                                   label="Номенклатура", order="Ref_Key")
                 source = "загружена из 1С и сохранена"
                 save_cache({
@@ -802,19 +1044,15 @@ class App(tk.Tk):
 
         self.noms, self.pairs, self.mg_keys, self.mg_by_name = {}, {}, set(), {}
         self.mapping = load_mapping()
-        n_mg = 0
+        self.pairs_multi, self.meta, self.mg_cards = {}, {}, {}
+        (self.noms, self.mg_cards, self.pairs_multi,
+         self.mg_by_name, self.mg_keys) = split_nomenclature(res["noms"])
         for n in res["noms"]:
-            if n.get("IsFolder") or n.get("DeletionMark"):
-                continue
-            name = n.get("Description") or ""
-            nn = norm(name)
-            if SUFFIX_RE.search(nn):
-                self.pairs[mg_base(nn)] = n["Ref_Key"]
-                self.mg_keys.add(n["Ref_Key"])
-                self.mg_by_name[nn] = n["Ref_Key"]
-                n_mg += 1
-            else:
-                self.noms[n["Ref_Key"]] = name
+            if not n.get("IsFolder") and not n.get("DeletionMark"):
+                self.meta[n["Ref_Key"]] = card_meta(n)
+        self.matcher = Matcher(self.mapping, self.pairs_multi, self.mg_by_name)
+        self.pairs = self.matcher.pairs
+        n_mg = len(self.mg_keys)
         self.say(f"Номенклатура {res.get('source', 'загружена')}: карточек {config.SUFFIX} — {n_mg}.")
 
         s = self.settings
@@ -825,17 +1063,28 @@ class App(tk.Tk):
             self.choose_warehouses()
 
     def reload_prices(self):
+        """Обычное обновление цен: инкрементально, новые документы дочитываются по шапкам."""
+        self.refresh(reason="кнопка «Обновить цены»")
+
+    def rebuild_prices(self):
+        """Принудительный пересбор базы цен — только по явному подтверждению."""
         if self.busy:
             return
-        self._force_prices = True
-        self.refresh()
+        if messagebox.askyesno(
+                "Пересобрать цены",
+                "Перечитать из 1С ВСЕ документы «Установка цен номенклатуры»?\n\n"
+                "Обычно это не нужно: новые документы подхватываются за 1–2 секунды.\n"
+                "Полное чтение занимает около 30 секунд."):
+            self._force_prices = True
+            self._prices_reason = "кнопка «Пересобрать цены»"
+            self.refresh()
 
     # ---------- кэш закупочных цен (раз в день; при «Передать» цены всё равно сверяются с 1С)
     # ---------- закупочные цены: своя база цен из документов «Установка цен номенклатуры»
-    # Первый раз (или по кнопке «Обновить цены») читаются все проведённые документы,
-    # дальше — только документы с датой не раньше последнего чтения. Результат хранится
-    # в prices_cache.json: по каждой позиции последняя цена «Закупочная».
-    PRICE_DB_VERSION = 2
+    # Первый раз (по кнопке «Обновить цены») читаются все проведённые документы; дальше —
+    # только шапки документов (лёгкий запрос) и табличные части новых проведённых документов.
+    # Результат хранится в prices_cache.json: по каждой позиции последняя цена «Закупочная».
+    PRICE_DB_VERSION = 3
 
     def load_price_db(self):
         try:
@@ -875,54 +1124,164 @@ class App(tk.Tk):
                 log(f"Цены: документы не прочитаны ({params}, {order}) — {str(e)[:300]}")
         raise RuntimeError(f"Документы установки цен не читаются: {last_err}")
 
-    def update_price_db(self, force=False, only_cached=False):
-        db = {"v": self.PRICE_DB_VERSION, "price_type": self.price_type,
-              "last": None, "day": None, "items": {}} if force else self.load_price_db()
-        # «Обновить цены» читает всё заново и заодно снова проверяет, разрешает ли 1С отбор по дате
-        # (после снятия ограничений доступа он начинает работать)
+    def fetch_price_headers(self):
+        """Шапки всех документов «Установка цен номенклатуры» — лёгкий запрос (без табличных частей)."""
+        return self.od.get_all(DOC_PRICE, {"$select": "Ref_Key,Date,Posted,DeletionMark"},
+                               page=2000, label="Документы цен (шапки)", order="Ref_Key")
+
+    def fetch_doc_rows(self, ref, page=1000, max_pages=50):
+        """Строки табличной части одного документа установки цен (с пагинацией).
+
+        Если 1С не поддерживает $skip и отдаёт одну и ту же страницу, цикл
+        останавливается по отсутствию новых строк (а не крутится бесконечно)."""
+        rows, seen, skip = [], set(), 0
+        for _ in range(max_pages):
+            part = self.od.get(f"{DOC_PRICE}(guid'{ref}')/Товары",
+                               {"$top": str(page), "$skip": str(skip)})
+            fresh = 0
+            for r in part:
+                key = r.get("LineNumber")
+                if key is None:
+                    key = json.dumps(r, sort_keys=True, ensure_ascii=False)
+                if key not in seen:
+                    seen.add(key)
+                    rows.append(r)
+                    fresh += 1
+            if len(part) < page or not fresh:
+                return rows
+            skip += page
+        log(f"Цены: в документе {ref} больше {page * max_pages} строк — взяты первые {len(rows)}")
+        return rows
+
+    def _take_price_rows(self, items, date, rows):
+        """Обновляет базу цен строками одного документа; возвращает число изменённых позиций."""
+        changed = 0
+        for r in rows:
+            if r.get("ВидЦены_Key") != self.price_type:
+                continue
+            nom, price = r.get("Номенклатура_Key"), float(r.get("Цена") or 0)
+            if not nom or price <= 0:
+                continue
+            old = items.get(nom)
+            if not old or date >= old[0]:
+                items[nom] = [date, price]
+                changed += 1
+        return changed
+
+    def _empty_price_db(self):
+        return {"v": self.PRICE_DB_VERSION, "price_type": self.price_type,
+                "last": None, "day": None, "items": {}}
+
+    def update_price_db(self, force=False, only_cached=False, reason=None):
+        """База закупочных цен: обычный путь — только шапки документов (инкрементально).
+
+        Полное чтение всех документов бывает только по трём причинам:
+        первый запуск / кэш без списка документов, изменился уже учтённый документ
+        (снят с проведения, перепроведён другой датой, удалён) или явная кнопка
+        «Пересобрать цены». Причина всегда пишется в журнал и в строку источника цен.
+        """
+        db = self._empty_price_db() if force else self.load_price_db()
         today = datetime.date.today().isoformat()
-        since = db.get("last")
-        no_filter = db.get("no_date_filter")       # 1С не даёт отбирать документы по дате
-        if since and (no_filter or only_cached) and db.get("day") == today:
-            return db, "сохранённые за сегодня (кнопка «Обновить цены» — перечитать)"
-        if no_filter:
-            since = None
-        try:
-            docs = self.fetch_price_docs(since)
-        except RuntimeError:
-            if not since:
-                raise
-            db["no_date_filter"] = True             # запоминаем: дальше — полное чтение раз в день
-            since = None
-            docs = self.fetch_price_docs(None)
+        docs_full = bool(db.get("docs_full")) and isinstance(db.get("docs"), dict)
+        if not docs_full and db.get("last") and (db.get("no_date_filter") or only_cached) \
+                and db.get("day") == today:
+            return db, "сохранённые за сегодня"
+        why = None
+        if docs_full:
+            try:
+                return self.update_price_db_fast(db)
+            except RuntimeError as e:
+                why = "изменились данные в 1С — " + str(e)[:400]
+        elif force:
+            why = "принудительный пересбор по кнопке"
+        elif not db.get("last"):
+            why = "кэша цен ещё нет (первый запуск)"
+        else:
+            why = "в кэше нет списка документов цен (кэш прежней версии)"
+        if reason and reason not in why:
+            why += f" [{reason}]"
+        log("Цены: полный пересбор — " + why)
+        # Полное чтение всех документов: первый запуск или безопасная пересборка после
+        # изменения/удаления учтённого документа. Отбор по дате в этой публикации 1С
+        # запрещён, поэтому фильтр не используется — иначе тратим полминуты на отказы.
+        docs = self.fetch_price_docs(None)
         now = datetime.datetime.now().replace(microsecond=0).isoformat()
-        items, n_docs, n_rows = db["items"], 0, 0
+        items, n_docs, docs_map = {}, 0, {}
         for d in docs:
+            docs_map[d["Ref_Key"]] = {"date": d.get("Date") or "",
+                                      "posted": bool(d.get("Posted")),
+                                      "deleted": bool(d.get("DeletionMark"))}
             if not d.get("Posted") or d.get("DeletionMark"):
                 continue
             date = d.get("Date") or ""
             if date > now:
                 continue
             n_docs += 1
-            for r in d.get("Товары") or []:
-                if r.get("ВидЦены_Key") != self.price_type:
-                    continue
-                nom, price = r.get("Номенклатура_Key"), float(r.get("Цена") or 0)
-                if not nom or price <= 0:
-                    continue
-                old = items.get(nom)
-                if not old or date >= old[0]:
-                    items[nom] = [date, price]
-                    n_rows += 1
-        # следующий раз читаем документы начиная со вчерашнего дня (с запасом)
+            self._take_price_rows(items, date, d.get("Товары") or [])
+        db["docs"] = docs_map
+        db["items"] = items
+        db["docs_full"] = True                      # прочитаны ВСЕ документы — дальше по новым
         db["last"] = (datetime.datetime.now() - datetime.timedelta(days=1)).strftime("%Y-%m-%dT00:00:00")
         db["day"] = today
+        db["rebuild_reason"] = why
+        db["rebuild_at"] = datetime.datetime.now().replace(microsecond=0).isoformat()
         self.save_price_db(db)
-        what = "все документы" if not since else f"новые документы с {since[:10]}"
-        return db, f"из 1С прочитаны {what}: {n_docs} шт."
+        return db, f"из 1С прочитаны все документы установки цен: {n_docs} шт. (пересбор: {why})"
 
-    def get_prices(self, need, force=False, only_cached=False):
-        db, src = self.update_price_db(force, only_cached)
+    def update_price_db_fast(self, db):
+        """Инкрементальное обновление базы цен: шапки документов + ТЧ только новых проведённых.
+
+        Кэш хранит по каждому документу дату/проведение/пометку удаления. Если учтённый
+        документ изменился (снят с проведения, помечен на удаление, перепроведён другой
+        датой) или исчез — поднимается RuntimeError с точным перечнем документов, и база
+        цен пересобирается полностью."""
+        docs = db["docs"]
+        heads = self.fetch_price_headers()
+        seen, todo, changed = set(), [], []
+        for h in heads:
+            key = h["Ref_Key"]
+            seen.add(key)
+            rec = {"date": h.get("Date") or "", "posted": bool(h.get("Posted")),
+                   "deleted": bool(h.get("DeletionMark"))}
+            old = docs.get(key)
+            if old is None:
+                todo.append((key, rec))                 # новый документ
+                continue
+            if old == rec:
+                continue
+            if not old.get("posted") and rec["posted"] and not rec["deleted"]:
+                todo.append((key, rec))                 # черновик провели — читаем как новый
+                continue
+            changed.append(f"{key} (было: проведён={old.get('posted')}, "
+                           f"дата={old.get('date')}, удалён={old.get('deleted')}; стало: "
+                           f"проведён={rec['posted']}, дата={rec['date']}, "
+                           f"удалён={rec['deleted']})")
+        if changed:
+            more = f" и ещё {len(changed) - 3}" if len(changed) > 3 else ""
+            raise RuntimeError("изменились уже учтённые документы установки цен: "
+                               + "; ".join(changed[:3]) + more)
+        gone = set(docs) - seen
+        if gone:
+            raise RuntimeError(f"из 1С исчезло документов установки цен: {len(gone)} ("
+                               + ", ".join(sorted(gone)[:3]) + ")")
+        items, n_docs, n_rows = db["items"], 0, 0
+        now = datetime.datetime.now().replace(microsecond=0).isoformat()
+        for key, rec in todo:
+            docs[key] = rec
+            if not rec["posted"] or rec["deleted"] or rec["date"] > now:
+                continue
+            n_docs += 1
+            n_rows += self._take_price_rows(items, rec["date"], self.fetch_doc_rows(key))
+        db["day"] = datetime.date.today().isoformat()
+        db["last"] = (datetime.datetime.now() - datetime.timedelta(days=1)).strftime("%Y-%m-%dT00:00:00")
+        self.save_price_db(db)
+        if not todo:
+            return db, f"из 1С прочитаны только шапки: {len(heads)} док., новых нет"
+        return db, (f"из 1С прочитаны шапки {len(heads)} док. и табличные части "
+                    f"{n_docs} новых ({n_rows} строк цен)")
+
+    def get_prices(self, need, force=False, only_cached=False, reason=None):
+        db, src = self.update_price_db(force, only_cached, reason=reason)
         res = {k: db["items"][k][1] for k in need if k in db["items"]}
         self.price_src = (f"Закупочные цены: {src}; в базе цен {len(db['items'])} поз.; "
                           f"цена есть у {len(res)} из {len(need)} передаваемых позиций.")
@@ -1007,31 +1366,41 @@ class App(tk.Tk):
         ttk.Button(frm, text="Сохранить", command=ok).grid(row=4, column=0, sticky="e")
 
     # ---------- остатки и список
-    def refresh(self):
+    def refresh(self, reason=None):
         if self.busy or not self.settings.get("src_key") or not self.price_type:
             return
+        if reason:
+            self._prices_reason = reason
         self.run_bg(self.load_stock_and_prices,
                     self.refresh_done, "Загружаю остатки и закупочные цены…")
 
     def find_pair(self, name):
-        """Ключ карточки (МГ) для позиции общего склада: сначала mapping.csv, потом по названию."""
-        mapped = self.mapping.get(norm(name))
-        if mapped:
-            return self.mg_by_name.get(mapped)
-        return self.pairs.get(mg_base(norm(name)))
+        """Ключ карточки (МГ) для позиции общего склада: mapping.csv, затем название."""
+        return self.matcher.pair(name)[0]
 
     def load_stock_and_prices(self):
         stores = {self.settings["dst_key"]}
         stores |= {self.warehouses[n] for n in self.store_names() if n in self.warehouses}
         stores.discard(self.settings["src_key"])
-        stock = self.od.stock(self.settings["src_key"], stores, self.mg_keys)
+        # новые карточки «(МГ)»: один лёгкий запрос (только шапки, ~0,1 с) — чтобы
+        # карточка, заведённая в 1С только что, сразу попала в список без перезагрузки
+        try:
+            mg_new = diff_mg_cards(fetch_mg_cards(self.od), self.mg_cards, self.noms)
+        except RuntimeError as e:
+            log("Проверка карточек " + config.SUFFIX + " не удалась — " + str(e)[:300])
+            mg_new = []
+        if mg_new:                       # сразу в пары: иначе позиция будет «без пары»
+            apply_cards(self, mg_new)
+        mg_keys = set(self.mg_keys) | {n["Ref_Key"] for n in mg_new}
+        stock = self.od.stock(self.settings["src_key"], stores, mg_keys)
         unknown = {k for (k, wh), v in stock.items()
-                   if k not in self.noms and k not in self.mg_keys}
+                   if k not in self.noms and k not in mg_keys}
         extra = []
         if unknown:
             log(f"Позиций с остатком нет в сохранённой номенклатуре: {len(unknown)} — догружаю")
-            extra = self.od.get_by_keys("Catalog_Номенклатура", unknown,
-                                        "Ref_Key,Description,IsFolder,DeletionMark")
+            extra = self.od.get_by_keys("Catalog_Номенклатура", unknown, MG_SELECT)
+        if extra or mg_new:
+            cache_add_cards(self.od, extra + mg_new)
         # цены нужны только для позиций, которые реально можно передать:
         # есть на общем складе и у них есть пара (МГ)
         src = self.settings["src_key"]
@@ -1046,43 +1415,31 @@ class App(tk.Tk):
                 need.add(k)
         force = getattr(self, "_force_prices", False)
         self._force_prices = False
-        prices = self.get_prices(need, force)
-        return stock, prices, extra
+        reason = getattr(self, "_prices_reason", None)
+        self._prices_reason = None
+        prices = self.get_prices(need, force, reason=reason)
+        return stock, prices, extra, mg_new
 
     def refresh_done(self, res):
-        stock, prices, extra = res
+        stock, prices, extra = res[0], res[1], res[2]
+        mg_new = res[3] if len(res) > 3 else []
         self.last_res = (stock, prices, [])
-        if extra:
-            for n in extra:
-                nn = norm(n.get("Description"))
-                if SUFFIX_RE.search(nn):
-                    self.pairs[mg_base(nn)] = n["Ref_Key"]
-                    self.mg_keys.add(n["Ref_Key"])
-                    self.mg_by_name[nn] = n["Ref_Key"]
-                else:
-                    self.noms[n["Ref_Key"]] = n.get("Description") or ""
-            self.say(f"Догружено карточек, которых не было в сохранённом списке: {len(extra)}.")
+        extra_added = apply_cards(self, extra)
+        if extra_added:
+            self.say(f"Догружено карточек, которых не было в сохранённом списке: {extra_added}.")
+        if mg_new:
+            self.say(f"Новые карточки {config.SUFFIX} из 1С: {len(mg_new)} — уже в списке пар.")
         src, dst = self.settings["src_key"], self.settings["dst_key"]
-        old, self.items = self.items, {}
-        no_pair = 0
-        for key, name in self.noms.items():
-            st = stock.get((key, src))
-            if not st or st[0] <= 0:
-                continue
-            pair = self.find_pair(name)
-            if not pair:            # нет карточки (МГ) — в списке не показываем
-                no_pair += 1
-                continue
-            price = prices.get(key)
-            ok = bool(pair and price)
+        old = self.items
+        found, no_pair, stats = collect_items(self.noms, self.meta, self.mg_cards, stock,
+                                              prices, src, dst, self.matcher)
+        self.items, self.no_pair, self.stats = {}, no_pair, stats
+        for key, it in found.items():
+            it["ok"] = bool(it["pair"] and it["price"])
             prev = old.get(key, {})
-            self.items[key] = {
-                "key": key, "name": name, "pair": pair, "price": price, "ok": ok,
-                "free": st[1],
-                "store": stock.get((pair, dst), [0.0, 0.0])[0] if pair else None,
-                "qty": prev.get("qty", 0.0) if ok else 0.0,
-                "checked": prev.get("checked", False) if ok else False,
-            }
+            it["qty"] = prev.get("qty", 0.0) if it["ok"] else 0.0
+            it["checked"] = prev.get("checked", False) if it["ok"] else False
+            self.items[key] = it
         no_price = sum(1 for i in self.items.values() if i["pair"] and not i["price"])
         if getattr(self.od, "price_info", ""):
             self.say("Источники цен в 1С — " + self.od.price_info + ".")
@@ -1091,11 +1448,17 @@ class App(tk.Tk):
             self.say(self.price_src)
             self.price_src = ""
         msg = f"Остатки обновлены: к передаче доступно {len(self.items)} позиций"
-        if no_pair:
-            msg += f" (ещё {no_pair} без карточки {config.SUFFIX} скрыты)"
+        if self.no_pair:
+            msg += f" (ещё {len(self.no_pair)} без карточки {config.SUFFIX} — вкладка «Без пары»)"
+        if stats.get("services"):
+            msg += f", услуг на складе не учитываем: {stats['services']}"
         if no_price:
             msg += f", без закупочной цены: {no_price}"
         self.say(msg + ".")
+        if self.no_pair:
+            log("Без пары (МГ): " + "; ".join(
+                f"{n['name']} (арт. {n['article'] or '—'}, свободно {fmt(n['free'])})"
+                for n in self.no_pair[:80]))
         self.render()
 
     def row_values(self, it):

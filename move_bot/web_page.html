@@ -38,11 +38,22 @@
   tr.off { color:#a0a4ab; }
   td input[type=number] { width:80px; text-align:right; }
   .wrap { overflow:auto; max-height:62vh; }
-  #result { white-space:pre-wrap; padding:10px 12px; border-radius:8px; display:none; }
-  #result.ok { background:var(--ok); display:block; }
-  #result.bad { background:var(--bad); display:block; }
-  pre { margin:0; white-space:pre-wrap; font:12px/1.4 Consolas, monospace; max-height:50vh; overflow:auto; }
-  #msgs { max-height:180px; }
+  .sline { color:var(--mute); font-size:13px; margin:0 0 10px; }
+  #result { display:none; padding:9px 12px; border-radius:8px; }
+  #result.ok { display:block; background:var(--ok); }
+  #result.bad { display:block; background:var(--bad); }
+  #result .sep { color:var(--mute); margin:0 6px; }
+  pre { margin:0; white-space:pre-wrap; font:12px/1.4 Consolas, monospace; }
+  .logbox { height:200px; overflow:auto; }
+  details.svc { margin-top:12px; }
+  details.svc summary { cursor:pointer; color:var(--mute); }
+  .modal { position:fixed; inset:0; background:rgba(15,20,30,.45); display:flex;
+           align-items:center; justify-content:center; z-index:50; padding:16px; }
+  .mbox { background:#fff; border-radius:12px; padding:18px; width:min(820px, 94vw);
+          max-height:88vh; display:flex; flex-direction:column; gap:10px; }
+  .mbox h2 { font-size:16px; margin:0; }
+  .mlist { overflow:auto; max-height:44vh; border:1px solid var(--line); border-radius:8px; }
+  .mtot { font-weight:600; }
   .hidden { display:none; }
   .err { background:var(--bad); padding:10px 12px; border-radius:8px; margin-bottom:12px; white-space:pre-wrap; }
 </style>
@@ -57,22 +68,23 @@
   <div id="err" class="err hidden"></div>
 
   <section id="p1">
+    <div class="sline" id="sline">Загрузка…</div>
     <div class="card">
       <div class="row">
         <span>Откуда: <b id="src">—</b></span>
         <span>→ Куда:</span>
         <select id="dst" onchange="setDst()"></select>
         <span class="mute" id="org"></span>
+        <button class="btn main" id="refr" style="margin-left:auto" onclick="refresh()">Обновить</button>
       </div>
       <div class="row" style="margin-top:10px">
         <input type="text" id="q" placeholder="Поиск по названию…" oninput="render()">
         <label><input type="checkbox" id="onlySel" onchange="render()"> только отмеченные</label>
-        <button class="btn" onclick="post('/api/refresh',{dst:val('dst')})">Обновить остатки</button>
-        <button class="btn" onclick="post('/api/refresh',{dst:val('dst'),force_prices:true})">Обновить цены</button>
       </div>
     </div>
 
     <div class="card">
+      <div id="result" style="margin-bottom:12px"></div>
       <div class="wrap"><table>
         <thead><tr><th style="width:34px"></th><th>Номенклатура (общий склад)</th>
           <th class="n">Свободно на общем</th><th class="n">В магазине (МГ)</th>
@@ -82,9 +94,21 @@
       <div class="row" style="margin-top:12px">
         <span id="sum" class="mute"></span>
         <button class="btn" onclick="sel={};render()">Снять отметки</button>
-        <button class="btn main" id="go" style="margin-left:auto" onclick="doMove()">Передать отмеченное</button>
+        <button class="btn main" id="go" style="margin-left:auto" onclick="askMove()">Передать отмеченное</button>
       </div>
-      <div id="result" style="margin-top:12px"></div>
+    </div>
+
+    <div class="card">
+      <div class="row">
+        <b>Без пары «(МГ)» — только Товары: <span id="npCount">0</span></b>
+        <span class="mute">эти позиции с остатком не передаются: в 1С нет карточки «… (МГ)»</span>
+        <button class="btn" onclick="$('npWrap').classList.toggle('hidden')">Показать / скрыть</button>
+      </div>
+      <div id="npWrap" class="wrap hidden" style="margin-top:10px"><table>
+        <thead><tr><th>Номенклатура (общий склад)</th><th>Артикул</th>
+          <th class="n">Свободно на общем</th><th>Причина</th></tr></thead>
+        <tbody id="npb"></tbody>
+      </table></div>
     </div>
   </section>
 
@@ -92,23 +116,52 @@
     <div class="card">
       <div class="row">
         <span>Версия: <b id="ver">—</b></span>
-        <button class="btn" onclick="logout()">Выйти</button>
-        <button class="btn" onclick="admin('/api/restart','Перезапустить бота? Он проверит обновления на GitHub и запустится снова (около минуты).')">Обновить и перезапустить</button>
-        <button class="btn" onclick="admin('/api/reinstall','Переустановить бота? Все файлы будут заново скачаны с GitHub. Настройки, сопоставление и кэш сохранятся.')">Переустановить</button>
-        <button class="btn" onclick="if(confirm('Загрузить номенклатуру из 1С заново? Займёт пару минут.'))post('/api/reload_noms',{})">Обновить номенклатуру</button>
+        <button class="btn" style="margin-left:auto" onclick="logout()">Выйти</button>
+        <button class="btn" title="Проверит обновления на GitHub и запустит бота заново (около минуты)."
+                onclick="admin('/api/restart','Перезапустить бота? Он проверит обновления на GitHub и запустится снова (около минуты).')">Перезапустить</button>
+        <button class="btn" title="Заново скачать файлы бота с GitHub. Настройки, сопоставление и кэш сохранятся."
+                onclick="admin('/api/reinstall','Переустановить бота? Все файлы будут заново скачаны с GitHub. Настройки, сопоставление и кэш сохранятся.')">Переустановить</button>
       </div>
+      <details class="svc">
+        <summary>Служебное</summary>
+        <div class="row" style="margin-top:10px">
+          <button class="btn" title="Перечитать из 1С все документы установки цен (около 30 с). Обычно не нужно."
+                  onclick="rebuildPrices()">Пересобрать все цены</button>
+          <button class="btn" title="Загрузить справочник номенклатуры из 1С заново (пара минут)."
+                  onclick="reloadNoms()">Обновить номенклатуру</button>
+        </div>
+      </details>
     </div>
     <div class="card">
-      <div class="row" style="margin-bottom:8px"><b>Журнал бота</b><button class="btn" onclick="loadLog()">Обновить</button></div>
-      <pre id="log">…</pre>
+      <div class="row" style="margin-bottom:8px">
+        <b>Журнал бота</b>
+        <button class="btn" onclick="loadLog()">Обновить</button>
+        <button class="btn" id="copyBtn" onclick="copyLog()">Скопировать</button>
+      </div>
+      <pre id="log" class="logbox">…</pre>
     </div>
   </section>
-
-  <div class="card"><b>Сообщения</b><pre id="msgs" style="margin-top:6px"></pre></div>
 </main>
 
+<div id="modal" class="modal hidden">
+  <div class="mbox">
+    <h2>Создать и провести документы?</h2>
+    <div id="mroute"></div>
+    <div class="mlist"><table>
+      <thead><tr><th>Номенклатура</th><th class="n">Кол-во</th><th class="n">Цена</th><th class="n">Сумма</th></tr></thead>
+      <tbody id="mb"></tbody>
+    </table></div>
+    <div id="mtot" class="mtot"></div>
+    <div class="mute">Все документы будут проведены.</div>
+    <div class="row" style="justify-content:flex-end; margin-top:4px">
+      <button class="btn" onclick="closeModal()">Отмена</button>
+      <button class="btn main" onclick="confirmMove()">Создать и провести</button>
+    </div>
+  </div>
+</div>
+
 <script>
-let S = {items:[]}, sel = {}, itemsSig = "", curTab = 1;
+let S = {items:[]}, sel = {}, itemsSig = "", noPairSig = "", curTab = 1;
 // базовый адрес: работает и на :8090/, и через IIS по адресу …/movebot
 const B = location.pathname.endsWith("/") ? location.pathname : location.pathname + "/";
 const $ = id => document.getElementById(id);
@@ -129,6 +182,19 @@ async function post(url, body){
   poll(); return j;
 }
 async function setDst(){ await post("/api/dst",{dst:val("dst")}); }
+async function refresh(){ await post("/api/refresh",{dst:val("dst")}); }
+async function rebuildPrices(){
+  const q = "Перечитать из 1С ВСЕ документы «Установка цен номенклатуры»?\n\n"
+          + "Обычно это не нужно: новые и перепроведённые документы подхватываются\n"
+          + "за 1–2 секунды при обычном обновлении.\n"
+          + "Полное чтение занимает около 30 секунд.";
+  if (!confirm(q)) return;
+  await post("/api/refresh",{dst:val("dst"), rebuild_prices:true});
+}
+async function reloadNoms(){
+  if (!confirm("Загрузить номенклатуру из 1С заново? Займёт пару минут.")) return;
+  await post("/api/reload_noms",{});
+}
 async function logout(){ await post("/api/logout",{}); location.href = B; }
 async function admin(url, q){
   if(!confirm(q)) return;
@@ -139,6 +205,33 @@ async function loadLog(){
   const r = await fetch(B+"api/log");
   if (r.status===401){ location.href = B; return; }
   $("log").textContent = await r.text(); $("log").scrollTop = 1e9; }
+async function copyLog(){
+  const t = $("log").textContent;
+  let done = false;
+  try { await navigator.clipboard.writeText(t); done = true; } catch(e){}
+  if (!done){
+    const ta = document.createElement("textarea");
+    ta.value = t; document.body.appendChild(ta); ta.select();
+    try { done = document.execCommand("copy"); } catch(e){}
+    document.body.removeChild(ta);
+  }
+  const b = $("copyBtn"); b.textContent = done ? "Скопировано" : "Не удалось";
+  setTimeout(()=>{ b.textContent = "Скопировать"; }, 1500);
+}
+
+function renderNoPair(){
+  const q = val("q").toLowerCase().replace(/ё/g,"е");
+  const all = S.no_pair || [];
+  const rows = all.filter(n => !q || String(n.name).toLowerCase().replace(/ё/g,"е").includes(q));
+  const svc = (S.stats && S.stats.services) ? ` (услуг на Общем не учитываем: ${S.stats.services})` : "";
+  $("npCount").textContent = all.length + svc;
+  $("npb").innerHTML = rows.length ? rows.map(n => {
+    const why = n.reason === "already_mg" ? "уже (МГ) на Общем" : `нет карточки «(МГ)»`;
+    return `<tr${n.reason === "already_mg" ? "" : ' class="off"'}><td>${esc(n.name)}</td>`
+         + `<td>${esc(n.article || "—")}</td><td class="n">${fmt(n.free)}</td>`
+         + `<td class="mute">${why}</td></tr>`;
+  }).join("") : `<tr><td colspan="4" class="mute">${S.ready ? "Все товары с остатком имеют пару (МГ)" : "Загрузка…"}</td></tr>`;
+}
 
 function render(){
   const q = val("q").toLowerCase().replace(/ё/g,"е"), only = $("onlySel").checked;
@@ -159,23 +252,77 @@ function render(){
   let n=0, cnt=0, total=0;
   for (const it of S.items){ const q2 = sel[it.key]||0; if(q2){ n++; cnt+=q2; total+=q2*(it.price||0);} }
   $("sum").textContent = `Отмечено: ${n} поз., ${fmt(cnt)} шт., на ${money(total)} ₽`;
+  renderNoPair();
 }
 function tog(k,on){ if(on){ sel[k]=sel[k]||1; } else delete sel[k]; render(); }
 function setQty(k,v){ v=parseFloat(String(v).replace(",",".")); if(v>0) sel[k]=v; else delete sel[k]; render(); }
 
-async function doMove(){
+let pending = null;      // строки передачи, подтверждённые в окне
+
+function renderSline(){
+  const st = S.stats || {}, parts = [];
+  if (S.ready){
+    const ready = (st.to_transfer != null) ? st.to_transfer : S.items.length;
+    if (st.updated || S.updated) parts.push("Обновлено в " + (st.updated || S.updated));
+    parts.push(ready + " поз. к передаче");
+    if (st.no_pair != null) parts.push(st.no_pair + " без пары (МГ)");
+    parts.push("цены " + (st.priced != null ? st.priced : 0) + "/" + ready);
+  } else {
+    parts.push("Загрузка данных из 1С…");
+  }
+  $("sline").textContent = parts.join(" · ");
+}
+
+function renderResult(){
+  const r = S.result, el = $("result");
+  if (!r){ el.className = ""; el.innerHTML = ""; return; }
+  const sp = ' <span class="sep">·</span> ', parts = [];
+  if (r.at) parts.push(esc(r.at));
+  if (r.ok){
+    if (r.count != null) parts.push("<b>" + r.count + " поз.</b>");
+    if (r.total != null) parts.push("<b>" + money(r.total) + " ₽</b>");
+    const docs = (r.docs || []).map(d => esc(d.title) + " № " + esc(d.number)).join(", ");
+    if (docs) parts.push(docs);
+    else parts.push(esc((r.text || "").split("\n").join("; ")));
+  } else {
+    parts.push(esc((r.text || "Ничего не создано").split("\n").join("; ")));
+  }
+  el.className = r.ok ? "ok" : "bad";
+  el.innerHTML = parts.join(sp);
+}
+
+function askMove(){
   const byKey = Object.fromEntries(S.items.map(i=>[i.key,i]));
   const lines = Object.entries(sel).filter(([k])=>byKey[k]).map(([k,q])=>({key:k,qty:q}));
   if(!lines.length){ alert("Ничего не отмечено."); return; }
   const over = lines.filter(l=>l.qty>byKey[l.key].free+1e-9).map(l=>byKey[l.key].name);
   if(over.length){ alert("Больше свободного остатка:\n"+over.join("\n")); return; }
-  const total = lines.reduce((s,l)=>s+l.qty*byKey[l.key].price,0);
+  let n = 0, cnt = 0, total = 0, rows = "";
+  for (const l of lines){
+    const it = byKey[l.key], sum = l.qty * (it.price || 0);
+    n++; cnt += l.qty; total += sum;
+    rows += `<tr><td>${esc(it.name)}</td><td class="n">${fmt(l.qty)}</td>`
+          + `<td class="n">${money(it.price)}</td><td class="n">${money(sum)}</td></tr>`;
+  }
   const dstName = $("dst").selectedOptions[0]?.text || "";
-  if(!confirm(`Пересортировать ${lines.length} поз. в (МГ) и передать на ${money(total)} ₽\n${S.org}\n${S.src} → ${dstName}\n\nВсе документы будут проведены.`)) return;
-  $("result").className=""; S.result=null;
+  $("mroute").innerHTML = `<b>${esc(S.src || "—")}</b> → <b>${esc(dstName || "—")}</b>`
+                        + (S.org ? ` <span class="mute">${esc(S.org)}</span>` : "");
+  $("mb").innerHTML = rows;
+  $("mtot").textContent = `Итого: ${n} поз. · ${fmt(cnt)} шт. · ${money(total)} ₽`;
+  pending = lines;
+  $("modal").classList.remove("hidden");
+}
+function closeModal(){ $("modal").classList.add("hidden"); pending = null; }
+async function confirmMove(){
+  if (!pending) return;
+  const lines = pending;
+  closeModal();
+  $("result").className = ""; S.result = null;
   const j = await post("/api/move",{dst:val("dst"),lines});
   if (j.started) sel = {};
 }
+document.addEventListener("keydown", e => { if (e.key === "Escape") closeModal(); });
+$("modal").addEventListener("mousedown", e => { if (e.target === $("modal")) closeModal(); });
 
 async function poll(){
   try{
@@ -185,6 +332,7 @@ async function poll(){
   }catch(e){ $("status").textContent = "Нет связи с ботом (перезапускается?)"; return; }
   $("status").textContent = S.status; $("status").classList.toggle("busy", S.busy);
   $("go").disabled = S.busy || !S.ready;
+  $("refr").disabled = S.busy || !S.ready;
   $("ver").textContent = S.version; $("src").textContent = S.src || "—"; $("org").textContent = S.org ? "("+S.org+")" : "";
   const ds = $("dst");
   const opts = S.stores.map(s=>`<option value="${s.key}" ${s.key===S.dst?"selected":""}>${esc(s.name)}</option>`).join("");
@@ -192,8 +340,10 @@ async function poll(){
   if (document.activeElement !== ds) ds.value = S.dst || "";
   const sig = JSON.stringify(S.items);
   if (sig !== itemsSig && !(document.activeElement && document.activeElement.type==="number")){ itemsSig = sig; render(); }
-  $("msgs").textContent = S.messages.join("\n"); $("msgs").scrollTop = 1e9;
-  if (S.result){ $("result").textContent = S.result.text; $("result").className = S.result.ok ? "ok" : "bad"; }
+  const npSig = JSON.stringify(S.no_pair || []);
+  if (npSig !== noPairSig){ noPairSig = npSig; renderNoPair(); }
+  renderSline();
+  renderResult();
   $("err").classList.toggle("hidden", !(S.error && !S.ready)); $("err").textContent = S.error ? "Ошибка: "+S.error : "";
 }
 poll(); setInterval(poll, 2000);

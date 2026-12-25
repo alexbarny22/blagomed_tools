@@ -10,6 +10,7 @@ import base64
 import datetime
 import socket
 import subprocess
+import sys
 import urllib.parse
 import functools
 import json
@@ -110,8 +111,10 @@ class Core:
 
     BORROW = ["PRICE_DB_VERSION", "store_names", "find_pair", "load_stock_and_prices",
               "get_prices", "load_price_db", "save_price_db", "fetch_price_docs",
-              "update_price_db", "pick_article", "sort_articles", "find_template", "vat_fields",
-              "move_work"]
+              "fetch_price_headers", "fetch_doc_rows", "update_price_db",
+              "update_price_db_fast", "_take_price_rows", "_empty_price_db",
+              "pick_article", "sort_articles", "find_template",
+              "vat_fields", "move_work"]
 
     def __init__(self):
         self.od = mb.OData()
@@ -119,19 +122,20 @@ class Core:
         self.settings = mb.load_settings()
         self.warehouses, self.noms, self.pairs = {}, {}, {}
         self.mg_keys, self.mg_by_name, self.mapping = set(), {}, {}
+        self.pairs_multi, self.meta, self.mg_cards = {}, {}, {}
+        self.matcher = mb.Matcher()
+        self.no_pair, self.stats = [], {}
         self.org_from = self.org_to = self.price_type = None
         self.items, self.ready, self.error = [], False, ""
         self.lock = threading.Lock()
         self.busy, self.status = False, "Запуск…"
-        self.messages = []          # журнал для страницы
+        self.updated_at = ""        # время последнего обновления остатков (ЧЧ:ММ)
         self.result = None          # итог последней передачи
         self._last_progress = 0.0
 
-    # --- журнал
+    # --- журнал: всё уходит в move_bot.log, на страницу — только сводка
     def say(self, msg):
         mb.log(msg)
-        self.messages.append(datetime.datetime.now().strftime("%H:%M:%S  ") + msg)
-        del self.messages[:-200]
 
     def progress(self, msg):
         now = time.time()
@@ -203,7 +207,8 @@ class Core:
                 noms, source = cache["noms"], "из сохранённого файла"
         if noms is None:
             noms = od.get_all("Catalog_Номенклатура",
-                              {"$select": "Ref_Key,Description,IsFolder,DeletionMark"},
+                              {"$select": "Ref_Key,Description,IsFolder,DeletionMark,"
+                                          "Артикул,Code,ТипНоменклатуры"},
                               label="Номенклатура", order="Ref_Key")
             source = "загружена из 1С"
             mb.save_cache({"saved": datetime.datetime.now().replace(microsecond=0).isoformat(),
@@ -226,17 +231,18 @@ class Core:
 
         self.noms, self.pairs, self.mg_keys, self.mg_by_name = {}, {}, set(), {}
         self.mapping = mb.load_mapping()
+        self.pairs_multi, self.meta, self.mg_cards = {}, {}, {}
+        (self.noms, self.mg_cards, self.pairs_multi,
+         self.mg_by_name, self.mg_keys) = mb.split_nomenclature(noms)
         for n in noms:
-            if n.get("IsFolder") or n.get("DeletionMark"):
-                continue
-            name = n.get("Description") or ""
-            nn = mb.norm(name)
-            if mb.SUFFIX_RE.search(nn):
-                self.pairs[mb.mg_base(nn)] = n["Ref_Key"]
-                self.mg_keys.add(n["Ref_Key"])
-                self.mg_by_name[nn] = n["Ref_Key"]
-            else:
-                self.noms[n["Ref_Key"]] = name
+            if not n.get("IsFolder") and not n.get("DeletionMark"):
+                self.meta[n["Ref_Key"]] = mb.card_meta(n)
+        self.matcher = mb.Matcher(self.mapping, self.pairs_multi, self.mg_by_name)
+        self.pairs = self.matcher.pairs
+        self.ready, self.error = True, ""
+        self.say(f"Номенклатура {source}: карточек {config.SUFFIX} — {len(self.mg_keys)}, "
+                 f"Товаров/услуг: {sum(1 for m in self.meta.values() if m['type'] == 'Товар')}/"
+                 f"{sum(1 for m in self.meta.values() if m['type'] == 'Услуга')}.")
 
         s = self.settings
         if s.get("src_key") not in self.warehouses.values():
@@ -253,38 +259,43 @@ class Core:
         self.say(f"Номенклатура {source}: карточек {config.SUFFIX} — {len(self.mg_keys)}.")
 
     # --- остатки и цены
-    def refresh(self, force_prices=False):
-        self._force_prices = force_prices
-        stock, prices, extra = self.load_stock_and_prices()
-        for n in extra:
-            nn = mb.norm(n.get("Description"))
-            if mb.SUFFIX_RE.search(nn):
-                self.pairs[mb.mg_base(nn)] = n["Ref_Key"]
-                self.mg_keys.add(n["Ref_Key"])
-                self.mg_by_name[nn] = n["Ref_Key"]
-            else:
-                self.noms[n["Ref_Key"]] = n.get("Description") or ""
+    def refresh(self, rebuild_prices=False, reason=None):
+        """Обычное обновление всегда инкрементально: цены — только шапки документов.
+
+        Полный пересбор базы цен (около 30 с) включается лишь явной кнопкой
+        «Пересобрать цены» либо автоматически при изменении учтённых документов в 1С.
+        """
+        self._force_prices = bool(rebuild_prices)
+        self._prices_reason = (reason or ("кнопка «Пересобрать цены»" if rebuild_prices else None))
+        res = self.load_stock_and_prices()
+        stock, prices, extra = res[0], res[1], res[2]
+        mg_new = res[3] if len(res) > 3 else []
+        extra_added = mb.apply_cards(self, extra)
+        if extra_added:
+            self.say(f"Догружено карточек, которых не было в сохранённом списке: {extra_added}.")
+        if mg_new:
+            self.say(f"Новые карточки {config.SUFFIX} из 1С: {len(mg_new)} — уже в списке пар.")
         self.last = (stock, prices)
+        self.updated_at = datetime.datetime.now().strftime("%H:%M")
         self.build_items()
         if getattr(self, "price_src", ""):
             self.say(self.price_src)
-        self.say(f"Остатки обновлены: доступно к передаче {len(self.items)} позиций.")
+        msg = f"Остатки обновлены: доступно к передаче {len(self.items)} позиций"
+        if self.no_pair:
+            msg += f"; без пары {config.SUFFIX}: {len(self.no_pair)} (вкладка «Без пары»)"
+        self.say(msg + ".")
 
     def build_items(self):
         stock, prices = self.last
         src, dst = self.settings["src_key"], self.settings["dst_key"]
-        items = []
-        for key, name in self.noms.items():
-            st = stock.get((key, src))
-            if not st or st[0] <= 0:
-                continue
-            pair = self.find_pair(name)
-            if not pair:
-                continue
-            items.append({"key": key, "name": name, "pair": pair, "price": prices.get(key),
-                          "free": st[1], "store": stock.get((pair, dst), [0.0, 0.0])[0]})
-        items.sort(key=lambda x: mb.norm(x["name"]))
-        self.items = items
+        found, no_pair, stats = mb.collect_items(self.noms, self.meta, self.mg_cards,
+                                                stock, prices, src, dst, self.matcher)
+        self.items = sorted(found.values(), key=lambda x: mb.norm(x["name"]))
+        # сводка для строки статуса на странице: поз. к передаче, цены «есть/всего»
+        stats["to_transfer"] = len(self.items)
+        stats["priced"] = sum(1 for i in self.items if i.get("price"))
+        stats["updated"] = self.updated_at
+        self.no_pair, self.stats = no_pair, stats
 
     def set_dst(self, key):
         name = next((n for n, k in self.warehouses.items() if k == key), None)
@@ -306,10 +317,16 @@ class Core:
             raise RuntimeError("Ничего не выбрано.")
         self.result = None
         res = self.move_work(lines)
+        # время итога: без него итог вчерашней передачи выглядит как сегодняшний
+        at = datetime.datetime.now().strftime("%d.%m.%Y %H:%M")
         if res.get("problems"):
-            self.result = {"ok": False, "text": "Ничего не создано:\n" + "\n".join(res["problems"])}
+            self.result = {"ok": False, "at": at,
+                           "text": "Ничего не создано:\n" + "\n".join(res["problems"])}
         else:
-            self.result = {"ok": True, "text": f"Готово: {res['count']} поз. на "
+            self.result = {"ok": True, "at": at,
+                           "count": res["count"], "total": res["total"],
+                           "docs": [{"title": t, "number": n} for t, n in res["done"]],
+                           "text": f"Готово: {res['count']} поз. на "
                            f"{mb.money(res['total'])} ₽\n" +
                            "\n".join(f"{t} № {n} — проведён" for t, n in res["done"])}
         self.say(self.result["text"].replace("\n", "; "))
@@ -411,10 +428,13 @@ def state():
               if n in core.warehouses] if core.ready else []
     return jsonify({
         "version": version(), "ready": core.ready, "busy": core.busy, "status": core.status,
-        "error": core.error, "messages": core.messages[-60:], "result": core.result,
+        "error": core.error, "result": core.result,
         "src": s.get("src_name"), "dst": s.get("dst_key"), "stores": stores,
         "org": f"{core.org_from[1]} → {core.org_to[1]}" if core.org_from else "",
         "items": core.items,
+        "no_pair": core.no_pair,
+        "stats": core.stats,
+        "updated": core.updated_at,
     })
 
 
@@ -424,7 +444,14 @@ def api_refresh():
     d = request.get_json(silent=True) or {}
     if d.get("dst"):
         core.set_dst(d["dst"])
-    ok = core.run("Загружаю остатки и цены…", lambda: core.refresh(bool(d.get("force_prices"))))
+    if d.get("force_prices") and not d.get("rebuild_prices"):
+        core.say("Внимание: устаревший запрос с force_prices — цены обновляются обычным "
+                 "путём, полный пересбор только кнопкой «Пересобрать цены».")
+    rebuild = bool(d.get("rebuild_prices"))
+    title = ("Пересобираю базу цен из 1С (все документы, около 30 с)…" if rebuild
+             else "Загружаю остатки и цены…")
+    ok = core.run(title, lambda: core.refresh(rebuild_prices=rebuild,
+                                              reason="веб-сервер"))
     return jsonify({"started": ok})
 
 
@@ -552,6 +579,23 @@ def boot():
     core.run("Подключаюсь к 1С и загружаю справочники…", go)
 
 
+def ensure_port_free(port):
+    """Защита от второго инстанса. На Windows SO_REUSEADDR (его ставят waitress
+    и werkzeug) позволяет двум процессам слушать один порт — отсюда дубли.
+    Пробуем занять порт эксклюзивно: занят — выходим, дубль не нужен."""
+    if not hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+        return
+    probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        probe.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        probe.bind(("0.0.0.0", port))
+    except OSError as e:
+        mb.log(f"Порт {port} уже занят ({e}) — второй инстанс не запускаю, выход")
+        sys.exit(0)
+    finally:
+        probe.close()
+
+
 def self_update():
     """Проверка обновлений при каждом запуске (нужно, если бот запускает панель ботов,
     а не server_run.bat). Если что-то обновилось — перезапускаемся уже с новыми файлами."""
@@ -573,6 +617,7 @@ def self_update():
 
 if __name__ == "__main__":
     _load_sessions()
+    ensure_port_free(PORT)
     self_update()
     mb.log(f"Веб-бот запущен, версия {version()}, порт {PORT}")
     threading.Thread(target=fix_task, daemon=True).start()
