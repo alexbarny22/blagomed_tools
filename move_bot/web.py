@@ -129,15 +129,13 @@ class Core:
         self.items, self.ready, self.error = [], False, ""
         self.lock = threading.Lock()
         self.busy, self.status = False, "Запуск…"
-        self.messages = []          # журнал для страницы
+        self.updated_at = ""        # время последнего обновления остатков (ЧЧ:ММ)
         self.result = None          # итог последней передачи
         self._last_progress = 0.0
 
-    # --- журнал
+    # --- журнал: всё уходит в move_bot.log, на страницу — только сводка
     def say(self, msg):
         mb.log(msg)
-        self.messages.append(datetime.datetime.now().strftime("%H:%M:%S  ") + msg)
-        del self.messages[:-200]
 
     def progress(self, msg):
         now = time.time()
@@ -278,6 +276,7 @@ class Core:
         if mg_new:
             self.say(f"Новые карточки {config.SUFFIX} из 1С: {len(mg_new)} — уже в списке пар.")
         self.last = (stock, prices)
+        self.updated_at = datetime.datetime.now().strftime("%H:%M")
         self.build_items()
         if getattr(self, "price_src", ""):
             self.say(self.price_src)
@@ -292,6 +291,10 @@ class Core:
         found, no_pair, stats = mb.collect_items(self.noms, self.meta, self.mg_cards,
                                                 stock, prices, src, dst, self.matcher)
         self.items = sorted(found.values(), key=lambda x: mb.norm(x["name"]))
+        # сводка для строки статуса на странице: поз. к передаче, цены «есть/всего»
+        stats["to_transfer"] = len(self.items)
+        stats["priced"] = sum(1 for i in self.items if i.get("price"))
+        stats["updated"] = self.updated_at
         self.no_pair, self.stats = no_pair, stats
 
     def set_dst(self, key):
@@ -321,6 +324,8 @@ class Core:
                            "text": "Ничего не создано:\n" + "\n".join(res["problems"])}
         else:
             self.result = {"ok": True, "at": at,
+                           "count": res["count"], "total": res["total"],
+                           "docs": [{"title": t, "number": n} for t, n in res["done"]],
                            "text": f"Готово: {res['count']} поз. на "
                            f"{mb.money(res['total'])} ₽\n" +
                            "\n".join(f"{t} № {n} — проведён" for t, n in res["done"])}
@@ -423,12 +428,13 @@ def state():
               if n in core.warehouses] if core.ready else []
     return jsonify({
         "version": version(), "ready": core.ready, "busy": core.busy, "status": core.status,
-        "error": core.error, "messages": core.messages[-60:], "result": core.result,
+        "error": core.error, "result": core.result,
         "src": s.get("src_name"), "dst": s.get("dst_key"), "stores": stores,
         "org": f"{core.org_from[1]} → {core.org_to[1]}" if core.org_from else "",
         "items": core.items,
         "no_pair": core.no_pair,
         "stats": core.stats,
+        "updated": core.updated_at,
     })
 
 
