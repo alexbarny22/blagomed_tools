@@ -231,7 +231,7 @@ async function poll(){
   const npSig = JSON.stringify(S.no_pair || []);
   if (npSig !== noPairSig){ noPairSig = npSig; renderNoPair(); }
   $("msgs").textContent = S.messages.join("\n"); $("msgs").scrollTop = 1e9;
-  if (S.result){ $("result").textContent = S.result.text; $("result").className = S.result.ok ? "ok" : "bad"; }
+  if (S.result){ $("result").textContent = (S.result.at ? "[" + S.result.at + "] " : "") + S.result.text; $("result").className = S.result.ok ? "ok" : "bad"; }
   $("err").classList.toggle("hidden", !(S.error && !S.ready)); $("err").textContent = S.error ? "Ошибка: "+S.error : "";
 }
 poll(); setInterval(poll, 2000);

@@ -10,6 +10,7 @@ import base64
 import datetime
 import socket
 import subprocess
+import sys
 import urllib.parse
 import functools
 import json
@@ -313,10 +314,14 @@ class Core:
             raise RuntimeError("Ничего не выбрано.")
         self.result = None
         res = self.move_work(lines)
+        # время итога: без него итог вчерашней передачи выглядит как сегодняшний
+        at = datetime.datetime.now().strftime("%d.%m.%Y %H:%M")
         if res.get("problems"):
-            self.result = {"ok": False, "text": "Ничего не создано:\n" + "\n".join(res["problems"])}
+            self.result = {"ok": False, "at": at,
+                           "text": "Ничего не создано:\n" + "\n".join(res["problems"])}
         else:
-            self.result = {"ok": True, "text": f"Готово: {res['count']} поз. на "
+            self.result = {"ok": True, "at": at,
+                           "text": f"Готово: {res['count']} поз. на "
                            f"{mb.money(res['total'])} ₽\n" +
                            "\n".join(f"{t} № {n} — проведён" for t, n in res["done"])}
         self.say(self.result["text"].replace("\n", "; "))
@@ -568,6 +573,23 @@ def boot():
     core.run("Подключаюсь к 1С и загружаю справочники…", go)
 
 
+def ensure_port_free(port):
+    """Защита от второго инстанса. На Windows SO_REUSEADDR (его ставят waitress
+    и werkzeug) позволяет двум процессам слушать один порт — отсюда дубли.
+    Пробуем занять порт эксклюзивно: занят — выходим, дубль не нужен."""
+    if not hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+        return
+    probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        probe.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        probe.bind(("0.0.0.0", port))
+    except OSError as e:
+        mb.log(f"Порт {port} уже занят ({e}) — второй инстанс не запускаю, выход")
+        sys.exit(0)
+    finally:
+        probe.close()
+
+
 def self_update():
     """Проверка обновлений при каждом запуске (нужно, если бот запускает панель ботов,
     а не server_run.bat). Если что-то обновилось — перезапускаемся уже с новыми файлами."""
@@ -589,6 +611,7 @@ def self_update():
 
 if __name__ == "__main__":
     _load_sessions()
+    ensure_port_free(PORT)
     self_update()
     mb.log(f"Веб-бот запущен, версия {version()}, порт {PORT}")
     threading.Thread(target=fix_task, daemon=True).start()
